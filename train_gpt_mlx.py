@@ -53,6 +53,7 @@ class Hyperparameters:
     # Validation always uses the full fineweb_val split.
     val_batch_size: int = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     train_log_every: int = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    val_max_batches: int = int(os.environ.get("VAL_MAX_BATCHES", 0))
     train_batch_tokens: int = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
     grad_accum_steps: int = int(os.environ.get("GRAD_ACCUM_STEPS", 8))
     train_seq_len: int = int(os.environ.get("TRAIN_SEQ_LEN", os.environ.get("TRAIN_MAX_SEQ_LEN", 1024)))
@@ -66,6 +67,8 @@ class Hyperparameters:
     warmup_steps: int = int(os.environ.get("WARMUP_STEPS", 20))
     warmdown_iters: int = int(os.environ.get("WARMDOWN_ITERS", 1200))
     max_wallclock_seconds: float = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 600.0))
+    benchmark_only: bool = bool(int(os.environ.get("BENCHMARK_ONLY", "0")))
+    stop_on_val_bpb: float = float(os.environ.get("STOP_ON_VAL_BPB", 0.0))
 
     # Model (defaults match the current baseline setup).
     vocab_size: int = int(os.environ.get("VOCAB_SIZE", 1024))
@@ -76,10 +79,14 @@ class Hyperparameters:
     mlp_mult: int = int(os.environ.get("MLP_MULT", 2))
     tie_embeddings: bool = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     tied_embed_init_std: float = float(os.environ.get("TIED_EMBED_INIT_STD", 0.005))
+    mlp_activation: str = os.environ.get("MLP_ACTIVATION", "relu2")
+    leaky_relu_slope: float = float(os.environ.get("LEAKY_RELU_SLOPE", 0.5))
     logit_chunk_tokens: int = int(os.environ.get("LOGIT_CHUNK_TOKENS", 0))
     logit_softcap: float = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
     rope_base: float = float(os.environ.get("ROPE_BASE", 10000.0))
+    rope_dims: int = int(os.environ.get("ROPE_DIMS", 0))
     qk_gain_init: float = float(os.environ.get("QK_GAIN_INIT", 1.5))
+    ln_scale: bool = bool(int(os.environ.get("LN_SCALE", "0")))
 
     # Optimizer. We keep the same per-group defaults as train_gpt.py.
     beta1: float = float(os.environ.get("BETA1", 0.9))
@@ -92,7 +99,12 @@ class Hyperparameters:
     muon_backend_steps: int = int(os.environ.get("MUON_BACKEND_STEPS", 5))
     muon_momentum_warmup_start: float = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
     muon_momentum_warmup_steps: int = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
+    muon_weight_decay: float = float(os.environ.get("MUON_WEIGHT_DECAY", 0.0))
+    adam_weight_decay: float = float(os.environ.get("ADAM_WEIGHT_DECAY", 0.0))
     grad_clip_norm: float = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+    ema_enabled: bool = bool(int(os.environ.get("EMA_ENABLED", "0")))
+    ema_decay: float = float(os.environ.get("EMA_DECAY", 0.997))
+    ema_start_step: int = int(os.environ.get("EMA_START_STEP", 0))
 
     out_dir: str = os.environ.get("OUT_DIR", "logs")
 
@@ -135,6 +147,13 @@ INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
         ",".join(CONTROL_TENSOR_NAME_PATTERNS),
     ).split(",")
     if pattern
+)
+FP16_EMBED_EXPORT = bool(int(os.environ.get("FP16_EMBED_EXPORT", "0")))
+GPTQ_LITE_EXPORT = bool(int(os.environ.get("GPTQ_LITE_EXPORT", "0")))
+GPTQ_LITE_PERCENTILES = tuple(
+    float(p.strip()) / 100.0
+    for p in os.environ.get("GPTQ_LITE_PERCENTILES", "99.9,99.99,99.99984").split(",")
+    if p.strip()
 )
 
 
@@ -303,6 +322,7 @@ class CausalSelfAttention(nn.Module):
         num_heads: int,
         num_kv_heads: int,
         rope_base: float,
+        rope_dims: int,
         qk_gain_init: float,
     ):
         super().__init__()
@@ -315,14 +335,24 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = dim // num_heads
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE")
+        self.rope_dims = self.head_dim if rope_dims <= 0 else rope_dims
+        if self.rope_dims > self.head_dim:
+            raise ValueError("rope_dims cannot exceed head_dim")
+        if self.rope_dims % 2 != 0:
+            raise ValueError("rope_dims must be even")
         kv_dim = self.num_kv_heads * self.head_dim
         self.c_q = CastedLinear(dim, dim)
         self.c_k = CastedLinear(dim, kv_dim)
         self.c_v = CastedLinear(dim, kv_dim)
         self.proj = CastedLinear(dim, dim)
         self.q_gain = mx.ones((num_heads,), dtype=mx.float32) * qk_gain_init
-        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
+        self.rope = nn.RoPE(self.rope_dims, traditional=False, base=rope_base)
         self.scale = self.head_dim ** -0.5
+
+    def apply_rope(self, x: mx.array) -> mx.array:
+        if self.rope_dims >= self.head_dim:
+            return self.rope(x)
+        return mx.concatenate((self.rope(x[..., : self.rope_dims]), x[..., self.rope_dims :]), axis=-1)
 
     def __call__(self, x: mx.array) -> mx.array:
         bsz, seqlen, dim = x.shape
@@ -330,8 +360,8 @@ class CausalSelfAttention(nn.Module):
         k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
-        q = self.rope(rms_norm(q).astype(COMPUTE_DTYPE))
-        k = self.rope(rms_norm(k).astype(COMPUTE_DTYPE))
+        q = self.apply_rope(rms_norm(q).astype(COMPUTE_DTYPE))
+        k = self.apply_rope(rms_norm(k).astype(COMPUTE_DTYPE))
         q = q * self.q_gain.astype(q.dtype)[None, :, None, None]
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
         y = y.transpose(0, 2, 1, 3).reshape(bsz, seqlen, dim)
@@ -340,14 +370,22 @@ class CausalSelfAttention(nn.Module):
 
 class MLP(nn.Module):
     # Baseline MLP uses relu^2 instead of GELU/SiLU. It is cheap and works well in this setup.
-    def __init__(self, dim: int, mlp_mult: int):
+    def __init__(self, dim: int, mlp_mult: int, activation: str, leaky_relu_slope: float):
         super().__init__()
         hidden = dim * mlp_mult
         self.fc = CastedLinear(dim, hidden)
         self.proj = CastedLinear(hidden, dim)
+        self.activation = activation
+        self.leaky_relu_slope = leaky_relu_slope
 
     def __call__(self, x: mx.array) -> mx.array:
-        x = nn.relu(self.fc(x))
+        x = self.fc(x)
+        if self.activation == "relu2":
+            x = nn.relu(x)
+        elif self.activation == "leakyrelu2":
+            x = mx.maximum(x, x * self.leaky_relu_slope)
+        else:
+            raise ValueError(f"Unsupported MLP_ACTIVATION={self.activation}")
         return self.proj(x * x)
 
 
@@ -359,23 +397,30 @@ class Block(nn.Module):
         num_kv_heads: int,
         mlp_mult: int,
         rope_base: float,
+        rope_dims: int,
         qk_gain_init: float,
+        activation: str,
+        leaky_relu_slope: float,
+        layer_idx: int,
+        ln_scale: bool,
     ):
         super().__init__()
         self.attn_norm = RMSNormNoWeight()
         self.mlp_norm = RMSNormNoWeight()
-        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
+        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, rope_dims, qk_gain_init)
+        self.mlp = MLP(dim, mlp_mult, activation, leaky_relu_slope)
         self.attn_scale = mx.ones((dim,), dtype=mx.float32)
         self.mlp_scale = mx.ones((dim,), dtype=mx.float32)
         self.resid_mix = mx.array(np.stack((np.ones((dim,), dtype=np.float32), np.zeros((dim,), dtype=np.float32))))
+        self.norm_scale = mx.array(1.0 / math.sqrt(layer_idx + 1) if ln_scale else 1.0, dtype=mx.float32)
 
     def __call__(self, x: mx.array, x0: mx.array) -> mx.array:
         mix = self.resid_mix.astype(x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        norm_scale = self.norm_scale.astype(x.dtype)
+        attn_out = self.attn(self.attn_norm(x) * norm_scale)
         x = x + self.attn_scale.astype(x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x) * norm_scale)
         return x
 
 
@@ -385,8 +430,9 @@ class GPT(nn.Module):
     # - decoder half consumes reversed skips with learned skip_weights
     # - tied embeddings for the LM head (the baseline default setup)
     def __init__(self, vocab_size: int, num_layers: int, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int,
-                 logit_chunk_tokens: int, logit_softcap: float, rope_base: float, tied_embed_init_std: float,
-                 qk_gain_init: float):
+                 logit_chunk_tokens: int, logit_softcap: float, rope_base: float, rope_dims: int,
+                 tied_embed_init_std: float, qk_gain_init: float, mlp_activation: str,
+                 leaky_relu_slope: float, ln_scale: bool):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
@@ -399,7 +445,19 @@ class GPT(nn.Module):
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
         self.skip_weights = mx.ones((self.num_skip_weights, dim), dtype=mx.float32)
         self.blocks = [
-            Block(dim, num_heads, num_kv_heads, mlp_mult, rope_base, qk_gain_init)
+            Block(
+                dim,
+                num_heads,
+                num_kv_heads,
+                mlp_mult,
+                rope_base,
+                rope_dims,
+                qk_gain_init,
+                mlp_activation,
+                leaky_relu_slope,
+                i,
+                ln_scale,
+            )
             for i in range(num_layers)
         ]
         self.final_norm = RMSNormNoWeight()
@@ -472,6 +530,8 @@ class Muon:
         out: dict[str, mx.array] = {}
         for k in self.keys:
             p = params[k]
+            if self.args.muon_weight_decay > 0 and lr > 0:
+                p = p * (1.0 - lr * self.args.muon_weight_decay)
             g = grads[k]
             buf = momentum * self.buffers[k] + g
             self.buffers[k] = buf
@@ -523,20 +583,49 @@ class SplitOptimizers:
 
         updated.update(self.muon.step(params, grads, step=step, lr_mul=lr_mul))
 
-        self.adam_embed.learning_rate = self.args.tied_embed_lr * lr_mul
+        embed_lr = self.args.tied_embed_lr * lr_mul
+        self.adam_embed.learning_rate = embed_lr
+        embed_params = {self.embed_key: params[self.embed_key]}
+        if self.args.adam_weight_decay > 0 and embed_lr > 0:
+            decay = 1.0 - embed_lr * self.args.adam_weight_decay
+            embed_params = {k: v * decay for k, v in embed_params.items()}
         updated.update(
             self.adam_embed.apply_gradients(
                 {self.embed_key: grads[self.embed_key]},
-                {self.embed_key: params[self.embed_key]},
+                embed_params,
             )
         )
 
-        self.adam_scalar.learning_rate = self.args.scalar_lr * lr_mul
+        scalar_lr = self.args.scalar_lr * lr_mul
+        self.adam_scalar.learning_rate = scalar_lr
         scalar_grads = {k: grads[k] for k in self.scalar_keys}
         scalar_params = {k: params[k] for k in self.scalar_keys}
+        if self.args.adam_weight_decay > 0 and scalar_lr > 0:
+            decay = 1.0 - scalar_lr * self.args.adam_weight_decay
+            scalar_params = {k: v * decay for k, v in scalar_params.items()}
         updated.update(self.adam_scalar.apply_gradients(scalar_grads, scalar_params))
 
         model.update(tree_unflatten(list(updated.items())))
+
+
+class ExponentialMovingAverage:
+    def __init__(self, params: dict[str, mx.array], decay: float):
+        self.decay = decay
+        self.shadow = {
+            k: mx.array(np.array(p.astype(mx.float32), copy=True), dtype=mx.float32).astype(p.dtype)
+            for k, p in params.items()
+        }
+
+    def update(self, params: dict[str, mx.array]) -> None:
+        keep = self.decay
+        add = 1.0 - keep
+        for k, p in params.items():
+            self.shadow[k] = (
+                self.shadow[k].astype(mx.float32) * keep + p.astype(mx.float32) * add
+            ).astype(p.dtype)
+
+    def copy_to_model(self, model: GPT) -> None:
+        model.update(tree_unflatten(list(self.shadow.items())))
 
 # ==============================================================================
 # QUANTIZATION (INT8 + ZLIB)
@@ -564,6 +653,9 @@ def _np_float32(arr: mx.array) -> np.ndarray:
 
 
 def keep_float_array(name: str, arr: mx.array, passthrough_orig_dtypes: dict[str, str]) -> np.ndarray:
+    if FP16_EMBED_EXPORT and name == "tok_emb.weight":
+        passthrough_orig_dtypes[name] = str(arr.dtype).split(".")[-1]
+        return np.ascontiguousarray(np.array(arr.astype(mx.float16), dtype=INT8_KEEP_FLOAT_STORE_DTYPE, copy=False))
     if any(pattern in name for pattern in INT8_KEEP_FLOAT_FP32_NAME_PATTERNS):
         return np.ascontiguousarray(_np_float32(arr))
     if arr.dtype in {mx.float32, mx.bfloat16}:
@@ -572,16 +664,41 @@ def keep_float_array(name: str, arr: mx.array, passthrough_orig_dtypes: dict[str
     return np.ascontiguousarray(np.array(arr, copy=True))
 
 
+def quantize_rowwise_with_percentile(f32: np.ndarray, clip_q: float) -> tuple[np.ndarray, np.ndarray]:
+    clip_abs = np.quantile(np.abs(f32), clip_q, axis=1) if f32.size else np.empty((f32.shape[0],), dtype=np.float32)
+    clipped = np.clip(f32, -clip_abs[:, None], clip_abs[:, None])
+    scale = np.maximum(clip_abs / 127.0, 1.0 / 127.0).astype(np.float32, copy=False)
+    q = np.clip(np.round(clipped / scale[:, None]), -127, 127).astype(np.int8, copy=False)
+    return np.ascontiguousarray(q), np.ascontiguousarray(scale.astype(INT8_PER_ROW_SCALE_DTYPE, copy=False))
+
+
 def quantize_float_array(arr: mx.array) -> tuple[np.ndarray, np.ndarray]:
     f32 = _np_float32(arr)
     if f32.ndim == 2:
         # Matrices get one scale per row, which usually tracks output-channel
         # ranges much better than a single tensor-wide scale.
-        clip_abs = np.quantile(np.abs(f32), INT8_CLIP_Q, axis=1) if f32.size else np.empty((f32.shape[0],), dtype=np.float32)
-        clipped = np.clip(f32, -clip_abs[:, None], clip_abs[:, None])
-        scale = np.maximum(clip_abs / 127.0, 1.0 / 127.0).astype(np.float32, copy=False)
-        q = np.clip(np.round(clipped / scale[:, None]), -127, 127).astype(np.int8, copy=False)
-        return np.ascontiguousarray(q), np.ascontiguousarray(scale.astype(INT8_PER_ROW_SCALE_DTYPE, copy=False))
+        if GPTQ_LITE_EXPORT and len(GPTQ_LITE_PERCENTILES) > 1:
+            best_q: np.ndarray | None = None
+            best_s: np.ndarray | None = None
+            best_err = np.full((f32.shape[0],), np.inf, dtype=np.float32)
+            for clip_q in GPTQ_LITE_PERCENTILES:
+                q, s = quantize_rowwise_with_percentile(f32, clip_q)
+                deq = q.astype(np.float32) * np.asarray(s, dtype=np.float32)[:, None]
+                diff = deq - f32
+                err = np.mean(diff * diff, axis=1, dtype=np.float32)
+                if best_q is None:
+                    best_q = q
+                    best_s = s
+                    best_err = err
+                    continue
+                better = err < best_err
+                if np.any(better):
+                    best_q[better] = q[better]
+                    best_s[better] = s[better]
+                    best_err[better] = err[better]
+            assert best_q is not None and best_s is not None
+            return np.ascontiguousarray(best_q), np.ascontiguousarray(best_s)
+        return quantize_rowwise_with_percentile(f32, INT8_CLIP_Q)
 
     # Vectors / scalars use a simpler per-tensor scale.
     clip_abs = float(np.quantile(np.abs(f32).reshape(-1), INT8_CLIP_Q)) if f32.size else 0.0
@@ -779,11 +896,20 @@ def eval_val(
         )
     val_batch_seqs = val_batch_tokens // args.train_seq_len
     total_seqs = (val_tokens.size - 1) // args.train_seq_len
-    total_batches = max((total_seqs + val_batch_seqs - 1) // val_batch_seqs, 1)
+    total_batches_full = max((total_seqs + val_batch_seqs - 1) // val_batch_seqs, 1)
+    total_batches = (
+        min(total_batches_full, args.val_max_batches)
+        if args.val_max_batches > 0
+        else total_batches_full
+    )
+    if log_fn is not None and total_batches < total_batches_full:
+        log_fn(f"WARNING: val_subset batches:{total_batches}/{total_batches_full}")
     total_loss_sum = 0.0
     total_tokens = 0.0
     total_bytes = 0.0
     for batch_idx, batch_seq_start in enumerate(range(0, total_seqs, val_batch_seqs), start=1):
+        if batch_idx > total_batches:
+            break
         batch_seq_end = min(batch_seq_start + val_batch_seqs, total_seqs)
         raw_start = batch_seq_start * args.train_seq_len
         raw_end = batch_seq_end * args.train_seq_len + 1
@@ -895,10 +1021,15 @@ def main() -> None:
         logit_chunk_tokens=args.logit_chunk_tokens,
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
+        rope_dims=args.rope_dims,
         tied_embed_init_std=args.tied_embed_init_std,
         qk_gain_init=args.qk_gain_init,
+        mlp_activation=args.mlp_activation,
+        leaky_relu_slope=args.leaky_relu_slope,
+        ln_scale=args.ln_scale,
     )
     opt = SplitOptimizers(model, args)
+    ema = ExponentialMovingAverage(dict(tree_flatten(model.parameters())), args.ema_decay) if args.ema_enabled else None
 
     # ==============================================================================
     # COMPILED TRAIN / EVAL FUNCTIONS (MLX)
@@ -937,17 +1068,30 @@ def main() -> None:
         f"seq_len:{args.train_seq_len} tie_embeddings:{args.tie_embeddings}"
     )
     log(
+        f"model_features mlp_activation:{args.mlp_activation} leaky_relu_slope:{args.leaky_relu_slope} "
+        f"rope_dims:{args.rope_dims if args.rope_dims > 0 else 'full'} ln_scale:{args.ln_scale}"
+    )
+    log(
         f"iterations:{args.iterations} train_batch_tokens:{args.train_batch_tokens} grad_accum_steps:{args.grad_accum_steps} "
         f"microbatch_tokens:{args.microbatch_tokens} microbatch_batch_size:{args.microbatch_tokens // args.train_seq_len} "
         f"val_batch_size:{args.val_batch_size} "
         f"warmup_steps:{args.warmup_steps} max_wallclock_seconds:{args.max_wallclock_seconds:.3f}"
     )
+    log(f"val_max_batches:{args.val_max_batches} benchmark_only:{args.benchmark_only}")
+    if args.stop_on_val_bpb > 0:
+        log(f"stop_on_val_bpb:{args.stop_on_val_bpb}")
     log(f"mlx_max_microbatch_tokens:{args.mlx_max_microbatch_tokens}")
+    log(f"fp16_embed_export:{FP16_EMBED_EXPORT}")
+    log(
+        f"ema_enabled:{args.ema_enabled} ema_decay:{args.ema_decay} ema_start_step:{args.ema_start_step} "
+        f"gptq_lite_export:{GPTQ_LITE_EXPORT} gptq_lite_percentiles:{GPTQ_LITE_PERCENTILES}"
+    )
     log(
         f"optimizer:muon+adam muon_matrix_params:{len(opt.matrix_keys)} scalar_params:{len(opt.scalar_keys)} "
         f"embed_lr:{args.tied_embed_lr} "
         f"matrix_lr:{args.matrix_lr} scalar_lr:{args.scalar_lr} "
-        f"muon_momentum:{args.muon_momentum} muon_steps:{args.muon_backend_steps}"
+        f"muon_momentum:{args.muon_momentum} muon_steps:{args.muon_backend_steps} "
+        f"muon_weight_decay:{args.muon_weight_decay} adam_weight_decay:{args.adam_weight_decay}"
     )
     log(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log(f"compute_dtype:{COMPUTE_DTYPE} compile:True")
@@ -1001,25 +1145,45 @@ def main() -> None:
     t0 = time.perf_counter()
     step = 0
     while True:
+        stop_on_metric = False
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
         if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
             train_time_ms += 1000.0 * (time.perf_counter() - t0)
-            # Validation always scans the same fixed full validation split.
-            val_loss, val_bpb = eval_val(
-                args,
-                compiled_loss,
-                val_tokens,
-                base_bytes_lut,
-                has_leading_space_lut,
-                is_boundary_token_lut,
-                log_fn=log,
-            )
-            if step % 25 == 0 or last_step:
+            if not (last_step and args.benchmark_only):
+                # Validation always scans the same fixed full validation split unless
+                # VAL_MAX_BATCHES is used to intentionally truncate it for local profiling.
+                val_loss, val_bpb = eval_val(
+                    args,
+                    compiled_loss,
+                    val_tokens,
+                    base_bytes_lut,
+                    has_leading_space_lut,
+                    is_boundary_token_lut,
+                    log_fn=log,
+                )
+                if step % 25 == 0 or last_step:
+                    log(
+                        f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+                        f"train_time:{train_time_ms:.0f}ms step_avg:{train_time_ms / max(step, 1):.2f}ms"
+                    )
+                if (
+                    args.stop_on_val_bpb > 0
+                    and step > 0
+                    and val_bpb <= args.stop_on_val_bpb
+                ):
+                    log(
+                        f"stopping_early: val_bpb_target target:{args.stop_on_val_bpb:.7f} "
+                        f"reached:{val_bpb:.7f} train_time:{train_time_ms:.0f}ms step:{step}/{args.iterations}"
+                    )
+                    stop_on_metric = True
+            elif last_step:
                 log(
-                    f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+                    f"benchmark_only_complete step:{step}/{args.iterations} "
                     f"train_time:{train_time_ms:.0f}ms step_avg:{train_time_ms / max(step, 1):.2f}ms"
                 )
             t0 = time.perf_counter()
+        if stop_on_metric:
+            break
         if last_step:
             if stop_after_step is not None and step < args.iterations:
                 log(f"stopping_early: wallclock_cap train_time:{train_time_ms:.0f}ms step:{step}/{args.iterations}")
@@ -1042,6 +1206,8 @@ def main() -> None:
         grads = clip_grad_tree(grads, args.grad_clip_norm)
         train_loss_value = float(train_loss.item())
         opt.step(model, grads, step=step, lr_mul=lr_mul)
+        if ema is not None and step >= args.ema_start_step:
+            ema.update(dict(tree_flatten(model.parameters())))
         mx.synchronize()
 
         step_ms = 1000.0 * (time.perf_counter() - step_t0)
@@ -1062,6 +1228,14 @@ def main() -> None:
     # We always write a raw artifact and a quantized artifact, then validate the
     # quantized roundtrip directly by loading the dequantized tensors back into the
     # model and running one final validation pass.
+    if args.benchmark_only:
+        log("benchmark_only: skipping serialization and final validation")
+        return
+
+    if ema is not None:
+        log("ema: applying shadow weights for serialization and final validation")
+        ema.copy_to_model(model)
+
     out_path = out_dir / f"{args.run_id}_mlx_model.npz"
     flat_state = {k: v for k, v in tree_flatten(model.state)}
     mx.savez(str(out_path), **flat_state)

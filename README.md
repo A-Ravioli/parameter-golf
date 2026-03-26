@@ -92,6 +92,24 @@ python3 train_gpt_mlx.py
 
 Validation always runs on the full `fineweb_val_*` split, which is the fixed first-50k-document set. The smoke command above skips periodic validation and just prints the final `val_loss` and `val_bpb` once at the end.
 
+### Running MLX Experiments With a Local GUI
+
+If you want a lightweight local control panel for MLX experiments, this repo also includes `mlx_run_gui.py`.
+
+It lets you:
+- launch `train_gpt_mlx.py` with custom env-var hyperparameters
+- stream the live training log in one window
+- scan the `logs/` directory and compare recent runs by step, train loss, `val_bpb`, final `val_bpb`, and artifact size
+
+Launch it with:
+
+```bash
+python3 mlx_run_gui.py
+```
+
+The app starts a small local web server and opens a browser tab, so there are no extra package requirements beyond the MLX training dependencies above.
+The default form values are smoke-test sized so you can iterate quickly on a laptop before scaling up.
+
 ### Scaling Up to a Remote Machine
 
 Once you're happy with your local tests, or you want more compute, switch to a remote CUDA machine.
